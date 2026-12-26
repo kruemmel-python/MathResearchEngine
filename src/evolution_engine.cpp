@@ -312,8 +312,8 @@ std::string EvolutionEngine::computeAlgorithmFingerprint(const std::string& code
     }
 
     // Fused RoPE + Attention Meta-Fusion Kernsignaturen
-    if (stripped.find("fused_rope_attention_streaming") != std::string::npos ||
-        stripped.find("m_prev") != std::string::npos ||
+    if (stripped.find("fused_rope_attention_streaming") != std::string::npos || 
+        stripped.find("m_prev") != std::string::npos || 
         stripped.find("o_acc") != std::string::npos ||
         (stripped.find("running_max") != std::string::npos && stripped.find("fused_rope") != std::string::npos)) {
         return "ALGO_FUSED_ROPE_FLASH_ATTENTION_STREAMING";
@@ -653,8 +653,8 @@ KernelAlgebraicStructure EvolutionEngine::analyzeKernelAlgebraicStructure(const 
 FamilyDomainSignature EvolutionEngine::inspectFamilySignature(const fs::path& workspace_path, const std::string& family_id) {
     FamilyDomainSignature sig;
     sig.family_id = family_id;
-    fs::path bDir = (family_id == "AFFINE_RECURRENCE")
-        ? (workspace_path / "baseline")
+    fs::path bDir = (family_id == "AFFINE_RECURRENCE") 
+        ? (workspace_path / "baseline") 
         : (workspace_path / "families" / family_id / "baseline");
     sig.baseline_dir = bDir;
     if (!fs::exists(bDir)) {
@@ -665,7 +665,7 @@ FamilyDomainSignature EvolutionEngine::inspectFamilySignature(const fs::path& wo
     for (const auto& entry : fs::directory_iterator(bDir)) {
         if (entry.is_regular_file() && entry.path().extension() == ".hpp") {
             std::string code = readFile(entry.path());
-            if (code.find("mre_generated") != std::string::npos &&
+            if (code.find("mre_generated") != std::string::npos && 
                (code.find("step(") != std::string::npos || code.find("step (") != std::string::npos)) {
                 sig.header_path = entry.path();
                 sig.header_filename = entry.path().filename().string();
@@ -2412,7 +2412,7 @@ int EvolutionEngine::runEvolutionCycle(GoalEvaluation* outGoal) {
             };
 
             // Hypothese 1: Precomputed Trigonometric & Recurrence Phase LUT
-            std::string precomputedDef =
+            std::string precomputedDef = 
                 "Tensor3 fused_state_modulated_rope_precomputed(const Tensor3& x, uint64_t position_offset = 0, double base = 10000.0) {\n"
                 "    const size_t pairs = x.d / 2;\n"
                 "    std::vector<double> cos_table(x.n * pairs), sin_table(x.n * pairs);\n"
@@ -3156,8 +3156,8 @@ int EvolutionEngine::runEvolutionCycle(GoalEvaluation* outGoal) {
                 "Dreidimensionale Tensorindizierung data[(b*n+i)*d+col] gehoistet zu Basiszeigern",
                 hoistCode.str()
             });
-        } else if (fs::exists(baseline_dir_ / "main.cpp") &&
-                   readFile(baseline_dir_ / "main.cpp").find("step_a") != std::string::npos &&
+        } else if (fs::exists(baseline_dir_ / "main.cpp") && 
+                   readFile(baseline_dir_ / "main.cpp").find("step_a") != std::string::npos && 
                    readFile(baseline_dir_ / "main.cpp").find("step_b") != std::string::npos) {
             std::string curBaseCode = readFile(baseline_dir_ / "main.cpp");
             auto makeFusedMain = [&](const std::string& newComputeBody) {

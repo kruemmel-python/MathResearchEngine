@@ -7,6 +7,7 @@
 #include "premise_resolver.hpp"
 #include "numeric_evaluator.hpp"
 #include "formula_analysis.hpp"
+#include "math_re_adapter.hpp"
 #include "verifier.hpp"
 #include "experiment_runner.hpp"
 #include "cli_monitor.hpp"
@@ -19,7 +20,9 @@
 #include "autonomous_software.hpp"
 #include "database_first_research.hpp"
 #include "evolution_engine.hpp"
-#include "kr_compiler.hpp"
+#include "research_coordinator.hpp"
+#include "verification_bridge.hpp"
+#include "axioma_memory.hpp"
 
 using namespace mre;
 
@@ -70,12 +73,26 @@ static void printUsage() {
               << "      Research software purposes, ask a coding model for implementations, compile and test candidates\n\n"
               << "  math_research_v03 database-first-software-research <source-db> <research-db> <workspace> <iterations> <seed> <api-url> <model> [lean-exe] [lean-script] [lean-root] [--provider=gemini|lm-studio] [--lm-studio-url=<url>] [--require-gemini|--require-model]\n"
               << "      Index the complete read-only mathematical DB, create an auditable dossier, optionally run Lean, and call Gemini or LM Studio\n\n"
+
+              << "  math_research_v03 axioma <output-dir> <topic> [local-litert-url] [max-output-tokens] [agent-count] [math-re-source-db]\n"
+              << "      Run 1, 2, or 4 specialised local roles; a supplied Math_re source DB is opened read-only for traceable candidate evidence\n\n"
+
+              << "  math_research_v03 axioma-selftest <output-dir>\n"
+              << "      Validate the local Axioma protocol without loading the model\n\n"
+
+              << "  math_research_v03 axioma-verify <axioma-run-dir> <lean-exe>\n"
+              << "      Submit only explicitly supplied Lean proof sketches to Math_re's Lean verifier\n\n"
+
+              << "  math_research_v03 axioma-export-html <axioma-run-dir> [local-litert-url] [max-output-tokens]\n"
+              << "      Create a local LLM assessment and self-contained HTML report for an existing Axioma run\n\n"
+
+              << "  math_research_v03 axioma-verify-selftest <output-dir>\n"
+              << "      Validate the Axioma verification bridge without Lean or a model\n\n"
+
+              << "  math_research_v03 axioma-memory-selftest <output-dir>\n"
+              << "      Validate Axioma's isolated persistent research memory\n\n"
               << "  math_research_v03 software-selftest <temp-dir>\n"
               << "      Validate the open-ended software laboratory and persistent research memory\n\n"
-              << "  math_research_v03 kr-check <project-dir>\n"
-              << "      Validate MRE_KR_HOME/KR_COMPILER_HOME and report the selected KR CLI\n\n"
-              << "  math_research_v03 kr-build <project-dir>\n"
-              << "      Build a project through the configured KR Java CLI for Windows\n\n"
               << "  math_research_v03 selftest <temp-dir>\n"
               << "      Execute complete 18-point automated validation test suite\n\n";
 }
@@ -95,34 +112,57 @@ int main(int argc, char** argv) {
 
         std::string cmd = argv[1];
 
-        if (cmd == "formula-check" && argc >= 3) {
-            return runFormulaAnalysis(argv[2], argc >= 4 ? fs::path(argv[3]) : fs::path{});
+        if (cmd == "axioma-selftest" && argc >= 3) {
+            return axioma::ResearchCoordinator::selftest(argv[2]);
+        }
+        if (cmd == "axioma-math-re-adapter-selftest" && argc >= 4) {
+            return axioma::mathReAdapterSelftest(argv[2], argv[3], argc >= 5 ? argv[4] : "");
+        }
+        if (cmd == "axioma" && argc >= 4) {
+            axioma::ResearchCoordinatorConfig config;
+            config.output_root = argv[2];
+            config.topic = argv[3];
+            if (argc >= 5) config.endpoint = argv[4];
+            if (argc >= 6) config.max_output_tokens = std::stoi(argv[5]);
+            if (argc >= 7) config.agent_count = std::stoi(argv[6]);
+            if (argc >= 8) config.source_database = argv[7];
+            const auto summary = axioma::ResearchCoordinator{}.run(config);
+            std::cout << "AXIOMA run: " << utf8(summary.run_directory)
+                      << " | roles completed: " << summary.completed_roles
+                      << " | structured roles: " << summary.structured_roles
+                      << " | all responses structured: " << (summary.all_structured ? "yes" : "no")
+                      << " | verification tasks: " << summary.verification_tasks
+                      << " | formally proven: " << summary.formally_proven << "\n";
+            // A malformed model response is a research result recorded in the
+            // run artifacts, not a launcher failure.  This keeps the GUI able
+            // to open and inspect completed runs while the summary above makes
+            // the quality signal explicit.
+            return 0;
+        }
+        if (cmd == "axioma-verify" && argc >= 4) {
+            const auto summary = axioma::verifyAxiomaRun(argv[2], argv[3]);
+            std::cout << "AXIOMA verification: queued=" << summary.queued
+                      << " lean_attempted=" << summary.lean_attempted
+                      << " formally_proven=" << summary.formally_proven
+                      << " report=" << utf8(summary.report_path) << "\n";
+            return 0;
+        }
+        if (cmd == "axioma-export-html" && argc >= 3) {
+            const std::string endpoint = argc >= 4 ? argv[3] : "http://127.0.0.1:9381";
+            const int tokens = argc >= 5 ? std::stoi(argv[4]) : 1536;
+            const auto report = axioma::ResearchCoordinator::exportHtmlReport(argv[2], endpoint, tokens);
+            std::cout << "AXIOMA HTML report: " << utf8(report) << "\n";
+            return 0;
+        }
+        if (cmd == "axioma-verify-selftest" && argc >= 3) {
+            return axioma::verificationBridgeSelftest(argv[2]);
+        }
+        if (cmd == "axioma-memory-selftest" && argc >= 3) {
+            return axioma::axiomaMemorySelftest(argv[2]);
         }
 
-        if ((cmd == "kr-check" || cmd == "kr-build") && argc >= 3) {
-            const fs::path project = fs::absolute(argv[2]);
-            check(fs::is_directory(project), "KR project directory missing: " + utf8(project));
-            const KrBuildInvocation invocation = resolveKrBuildInvocation(project);
-            if (!invocation.available) {
-                std::cerr << "KR_CONFIGURATION_ERROR: " << invocation.diagnostic << "\n";
-                return 1;
-            }
-            std::cout << "KR_PROVIDER=" << invocation.provider << "\n";
-            if (cmd == "kr-check") return 0;
-            const ProcessResult result = runProcess(invocation.command, 1800000);
-            std::cout << result.output;
-            if (result.timed_out) {
-                std::cerr << "KR_BUILD_TIMEOUT\n";
-                return 3;
-            }
-            if (result.exit_code != 0) return result.exit_code;
-            const fs::path artifact = findKrArtifact(project);
-            if (artifact.empty()) {
-                std::cerr << "KR_ARTIFACT_ERROR: no executable below " << utf8(project / "KR_BUILD") << "\n";
-                return 1;
-            }
-            std::cout << "KR_ARTIFACT=" << utf8(artifact) << "\n";
-            return 0;
+        if (cmd == "formula-check" && argc >= 3) {
+            return runFormulaAnalysis(argv[2], argc >= 4 ? fs::path(argv[3]) : fs::path{});
         }
 
         if (cmd == "semantic-probe" && argc >= 8) {

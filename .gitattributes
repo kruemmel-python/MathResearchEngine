@@ -9,3 +9,7 @@
 *.mre text eol=lf
 *.mreformula text eol=lf
 *.ps1 text eol=crlf
+
+# The canonical formula corpus is deliberately stored in Git LFS, never in
+# ordinary Git history.  It is required for source-bound AXIOMA research.
+data/math_re/research.sqlite filter=lfs diff=lfs merge=lfs -text

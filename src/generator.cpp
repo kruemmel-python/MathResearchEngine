@@ -108,7 +108,32 @@ std::vector<Candidate> HypothesisGenerator::generate(
         auto evolved = HypothesisEvolutionEngine::evolve(
             pool, a, b, seed + static_cast<uint64_t>(i), 12, k4d_guided
         );
-
+        // Random pairs overwhelmingly collapse to DirectCheck or an arbitrary
+        // proposition equivalence. Before accepting a research seed, search a
+        // bounded deterministic neighbourhood for an actual typed operation:
+        // composition, commutation, or an invariant relation. This does not
+        // assert the resulting relation; it merely gives the later numeric and
+        // Lean stages a nontrivial construction to investigate.
+        const auto structural = [](HypothesisRelation relation) {
+            return relation == HypothesisRelation::MorphismComposition ||
+                   relation == HypothesisRelation::EndomorphismCommutation ||
+                   relation == HypothesisRelation::InvariantKernel ||
+                   relation == HypothesisRelation::PropositionImplication;
+        };
+        if (!structural(evolved.relation)) {
+            const size_t n = pool.size();
+            for (size_t attempt = 0; attempt < std::min<size_t>(n * 2, 256); ++attempt) {
+                const size_t candidate_a = (a + attempt * 17 + 1) % n;
+                const size_t candidate_b = (b + attempt * 31 + 3) % n;
+                if (candidate_a == candidate_b) continue;
+                auto alternative = HypothesisEvolutionEngine::evolve(
+                    pool, candidate_a, candidate_b, seed + static_cast<uint64_t>(i * 257 + attempt + 1),
+                    12, k4d_guided);
+                if (!structural(alternative.relation)) continue;
+                evolved = std::move(alternative);
+                break;
+            }
+        }
         c.source_a = evolved.root_a.name;
         c.source_b = evolved.root_b.name;
         c.file_a = evolved.root_a.file;

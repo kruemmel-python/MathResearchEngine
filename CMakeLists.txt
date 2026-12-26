@@ -40,15 +40,21 @@ set(ENGINE_SOURCES
     src/database_first_research.cpp
     src/database_first_complete.cpp
     src/evolution_engine.cpp
+    agents/litert_backend.cpp
+    agents/agent_protocol.cpp
+    agents/research_coordinator.cpp
+    agents/verification_bridge.cpp
+    agents/axioma_memory.cpp
+    agents/math_re_adapter.cpp
 )
 
 add_executable(math_research_v03 ${ENGINE_SOURCES})
 
-target_include_directories(math_research_v03 PRIVATE src k4d)
+target_include_directories(math_research_v03 PRIVATE src k4d agents)
 add_test(NAME k4d_selftest COMMAND math_research_v03 k4d-selftest)
 
 if(WIN32)
-    target_link_libraries(math_research_v03 PRIVATE ${MRE_SQLITE_LIBRARY} user32)
+    target_link_libraries(math_research_v03 PRIVATE ${MRE_SQLITE_LIBRARY} user32 winhttp)
     target_compile_definitions(math_research_v03 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
     if(MSVC)
         target_compile_options(math_research_v03 PRIVATE /W4 /WX /permissive- /EHsc)
@@ -95,6 +101,20 @@ if(WIN32)
         target_compile_options(math_research_ide PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
     target_link_libraries(math_research_ide PRIVATE comctl32 comdlg32 shell32 ${MRE_SQLITE_LIBRARY})
+
+    add_executable(math_axioma_ide WIN32 ui/axioma_ide.cpp)
+    target_compile_definitions(math_axioma_ide PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+    if(MSVC)
+        target_compile_options(math_axioma_ide PRIVATE /W4 /WX /permissive- /EHsc)
+    else()
+        target_compile_options(math_axioma_ide PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    target_link_libraries(math_axioma_ide PRIVATE shell32)
+endif()
+
+if(MSVC)
+    add_executable(math_database_first_ide WIN32 ui/database_first_ide.cpp)
+    target_compile_options(math_database_first_ide PRIVATE /W4 /WX /permissive- /EHsc)
 endif()
 
 # Autonomous Application Discovery Lab (standalone C++20 generator).

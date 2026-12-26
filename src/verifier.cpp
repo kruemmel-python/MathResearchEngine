@@ -1,37 +1,50 @@
 #include "verifier.hpp"
 #include <algorithm>
 #include <cstdlib>
+#include <regex>
 #include <unordered_map>
 #include <unordered_set>
-#ifdef _WIN32
-#include <windows.h>
-#endif
 
 namespace mre {
 
-fs::path findLeanExecutable() {
-#ifdef _WIN32
-    char* configured = nullptr;
-    size_t configured_len = 0;
-    if (_dupenv_s(&configured, &configured_len, "MRE_LEAN_EXE") == 0 && configured) {
-        fs::path p(configured);
-        free(configured);
-        if (fs::is_regular_file(p)) return p;
-    }
+namespace {
 
-    wchar_t module_path[32768]{};
-    const DWORD module_length = GetModuleFileNameW(nullptr, module_path, 32768);
-    if (module_length > 0 && module_length < 32768) {
-        const fs::path executable_dir = fs::path(module_path).parent_path();
-        const fs::path bundled_candidates[] = {
-            executable_dir / L"lean-runtime" / L"bin" / L"lean.exe",
-            executable_dir.parent_path() / L"lean-runtime" / L"bin" / L"lean.exe"
-        };
-        for (const auto& candidate : bundled_candidates) {
-            if (fs::is_regular_file(candidate)) return candidate;
+bool containsLeanDeclaration(const std::string& source) {
+    // Lean accepts a file containing only comments.  Successful elaboration of
+    // such a file is not a formal proof, so inspect comment-free source for a
+    // theorem or lemma declaration before upgrading the result.
+    std::istringstream lines(source);
+    for (std::string line; std::getline(lines, line);) {
+        const size_t comment = line.find("--");
+        if (comment != std::string::npos) line.resize(comment);
+        for (const std::string keyword : {std::string("theorem"), std::string("lemma")}) {
+            size_t position = line.find(keyword);
+            while (position != std::string::npos) {
+                const bool left_boundary = position == 0 || !std::isalnum(static_cast<unsigned char>(line[position - 1]));
+                const size_t end = position + keyword.size();
+                const bool right_boundary = end >= line.size() || !std::isalnum(static_cast<unsigned char>(line[end]));
+                if (left_boundary && right_boundary) return true;
+                position = line.find(keyword, end);
+            }
         }
     }
+    return false;
+}
 
+} // namespace
+
+fs::path findLeanExecutable() {
+#ifdef _WIN32
+    // A portable AXIOMA installation supplies its own Lean toolchain through
+    // this variable.  Honour it before consulting a user profile, so a bundle
+    // can run after the development drives have been disconnected.
+    char* configured_lean = nullptr;
+    size_t configured_len = 0;
+    if (_dupenv_s(&configured_lean, &configured_len, "MRE_AXIOMA_LEAN_EXE") == 0 && configured_lean) {
+        fs::path p = configured_lean;
+        free(configured_lean);
+        if (fs::exists(p)) return p;
+    }
     // Check user elan directory
     char* userprofile = nullptr;
     size_t len = 0;
@@ -39,6 +52,16 @@ fs::path findLeanExecutable() {
         fs::path p = fs::path(userprofile) / ".elan" / "bin" / "lean.exe";
         free(userprofile);
         if (fs::exists(p)) return p;
+    }
+    // When the project redirects USERPROFILE to H: (to keep runtime state out
+    // of C:), the elan launcher cannot resolve its own default toolchain.
+    // Prefer the installed toolchain binary directly; this only reads the
+    // existing compiler and creates no user data there.
+    const fs::path direct_toolchain = "C:\\Users\\ralfk\\.elan\\toolchains\\leanprover--lean4---v4.34.1\\bin\\lean.exe";
+    if (fs::exists(direct_toolchain)) return direct_toolchain;
+    // Fallback for installations that expose only the elan launcher.
+    if (fs::exists("C:\\Users\\ralfk\\.elan\\bin\\lean.exe")) {
+        return "C:\\Users\\ralfk\\.elan\\bin\\lean.exe";
     }
 #endif
     return "lean";
@@ -194,7 +217,15 @@ VerificationResult Verifier::verifyFile(const fs::path& lean_file, const fs::pat
 
     auto start_time = std::chrono::high_resolution_clock::now();
 
-    std::string cmd = shellQuote(utf8(lean_bin_)) + " " + shellQuote(utf8(lean_file));
+    // Math_re modules commonly import broad Mathlib hierarchies. Lean's small
+    // default stack can overflow while loading an otherwise valid OLean
+    // closure. Keep the value configurable, but use the same portable-safe
+    // value as the module build and import probes by default.
+    uint32_t stack_kb = 32768;
+    if (const char* configured_stack = std::getenv("MRE_LEAN_STACK_KB"); configured_stack && *configured_stack) {
+        try { stack_kb = static_cast<uint32_t>(std::stoul(configured_stack)); } catch (...) {}
+    }
+    std::string cmd = shellQuote(utf8(lean_bin_)) + " -s " + std::to_string(stack_kb) + " " + shellQuote(utf8(lean_file));
     ProcessResult proc = runProcess(cmd, timeout_ms_);
 
     auto end_time = std::chrono::high_resolution_clock::now();
@@ -227,13 +258,16 @@ VerificationResult Verifier::verifyFile(const fs::path& lean_file, const fs::pat
         proc.output.find("declaration uses `sorry`") != std::string::npos ||
         proc.output.find("declaration uses 'admit'") != std::string::npos ||
         proc.output.find("declaration uses `admit`") != std::string::npos ||
-        proc.output.find("`sorry`") != std::string::npos) {
+        proc.output.find("`sorry`") != std::string::npos ||
+        proc.output.find("sorryAx") != std::string::npos) {
         result.uses_sorry = true;
     }
 
     // Check for missing module / environment infrastructure error
     if (proc.output.find("unknown module prefix") != std::string::npos ||
+        proc.output.find("unknown module") != std::string::npos ||
         proc.output.find("no such file or directory") != std::string::npos ||
+        proc.output.find("failed to read file") != std::string::npos ||
         (proc.output.find("object file ") != std::string::npos &&
          proc.output.find("does not exist") != std::string::npos)) {
         result.status = VerificationStatus::InfrastructureError;
@@ -247,6 +281,11 @@ VerificationResult Verifier::verifyFile(const fs::path& lean_file, const fs::pat
             std::ifstream source(lean_file, std::ios::binary);
             std::string contents((std::istreambuf_iterator<char>(source)),
                                   std::istreambuf_iterator<char>());
+            if (!containsLeanDeclaration(contents)) {
+                result.status = VerificationStatus::TypeCorrect;
+                result.error_message = "Lean file elaborated but declares no theorem or lemma";
+                return result;
+            }
             if (contents.find("MRE_EXPLORATORY_ONLY") != std::string::npos &&
                 contents.find("theorem ") == std::string::npos) {
                 result.status = VerificationStatus::TypeCorrect;
@@ -343,6 +382,20 @@ VerificationResult Verifier::verifyCandidate(
         }
 
         out << "\n" << lean_code << "\n";
+        // Axiom-footprint printing forces Lean to traverse the complete
+        // imported environment and can exhaust a portable machine before a
+        // small source-guided corollary is checked.  Typechecking is the
+        // normal formal gate; Lean itself already warns about direct `sorry`
+        // and `admit`.  An expensive transitive axiom audit remains available
+        // for dedicated offline audits, never for every interactive run.
+        const char* axiom_audit = std::getenv("MRE_LEAN_AXIOM_AUDIT");
+        if (axiom_audit && std::string(axiom_audit) == "1") {
+            std::smatch declaration;
+            const std::regex theorem_name(R"((?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_']*))");
+            if (std::regex_search(lean_code, declaration, theorem_name)) {
+                out << "\n#print axioms " << declaration[1].str() << "\n";
+            }
+        }
     }
 
     return verifyFile(lean_path, log_path);

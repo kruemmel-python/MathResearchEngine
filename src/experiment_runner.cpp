@@ -224,7 +224,7 @@ ResearchChainSummary ExperimentRunner::runResearchChain(
         std::cout << "[CHAIN] Initializing Depth 1 root theorem using strategy: " << strategyToString(strategy) << "...\n";
         auto root_candidates = generator_.generate(source_db, 1, seed, strategy, "", true, k4d_guided);
         if (root_candidates.empty()) throw std::runtime_error("Failed to generate root candidate.");
-
+        
         auto& c = root_candidates[0];
         c.chain_depth = 1;
         c.parent_id = 0;

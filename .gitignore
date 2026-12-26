@@ -8,6 +8,8 @@
 /.vscode/
 /.idea/
 /.cache/
+/.runtime/
+/AppData/
 /.github-publish/
 
 *.db
@@ -16,6 +18,11 @@
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
+
+# The canonical corpus is the only SQLite database released with the project.
+!data/
+!data/math_re/
+!data/math_re/research.sqlite
 *.log
 *.tmp
 *.bak

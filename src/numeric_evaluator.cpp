@@ -13,6 +13,7 @@ struct EvalValue {
 class ExprParser {
     std::string src_;
     size_t pos_ = 0;
+    double iterator_ = std::numeric_limits<double>::quiet_NaN();
 
     void skipSpace() {
         while (pos_ < src_.size() && std::isspace(static_cast<unsigned char>(src_[pos_]))) {
@@ -31,7 +32,8 @@ class ExprParser {
     }
 
 public:
-    explicit ExprParser(const std::string& s) : src_(s) {}
+    explicit ExprParser(const std::string& s, double iterator = std::numeric_limits<double>::quiet_NaN())
+        : src_(s), iterator_(iterator) {}
 
     EvalValue parse(double x, double y) {
         auto result = parseExpr(x, y);
@@ -78,6 +80,12 @@ public:
                     }
                     left.val /= right.val;
                 }
+            } else if (op == '(' || op == 'x' || op == 'X' || op == 'y' || op == 'Y' ||
+                       op == 'n' || op == 'N' || op == 'i' || op == 'I') {
+                // Standard compact mathematical notation: 2x, 2i, x(y+1).
+                auto right = parseFactor(x, y);
+                if (!right.valid) return right;
+                left.val *= right.val;
             } else {
                 break;
             }
@@ -107,6 +115,19 @@ public:
     EvalValue parsePrimary(double x, double y) {
         skipSpace();
         char c = peek();
+        // Keep the expression language deliberately small, but support the
+        // elementary square root needed for dimensionless proper-time factors
+        // such as sqrt(1-(v/c)^2).
+        if (src_.compare(pos_, 4, "sqrt") == 0) {
+            pos_ += 4;
+            if (get() != '(') return {0.0, false, "sqrt requires parentheses"};
+            auto res = parseExpr(x, y);
+            if (!res.valid) return res;
+            if (get() != ')') return {0.0, false, "Mismatched parentheses in sqrt"};
+            if (res.val < 0.0) return {0.0, false, "sqrt of a negative value"};
+            res.val = std::sqrt(res.val);
+            return res;
+        }
         if (c == '-') {
             get();
             auto res = parsePrimary(x, y);
@@ -124,9 +145,22 @@ public:
             get();
             return {x, true, ""};
         }
+        // Research prompts commonly use n for a one-dimensional natural-number
+        // parameter. The evaluator still samples its single numeric axis x;
+        // accepting n as an alias lets the verification bridge reject or
+        // survive the actual expression rather than failing only on notation.
+        if (c == 'n' || c == 'N') {
+            get();
+            return {x, true, ""};
+        }
         if (c == 'y' || c == 'Y') {
             get();
             return {y, true, ""};
+        }
+        if (c == 'i' || c == 'I') {
+            get();
+            if (std::isnan(iterator_)) return {0.0, false, "Summation iterator used outside sum"};
+            return {iterator_, true, ""};
         }
         if (std::isdigit(static_cast<unsigned char>(c)) || c == '.') {
             size_t start = pos_;
@@ -144,25 +178,73 @@ public:
     }
 };
 
+std::string trimSpaces(std::string value) {
+    value.erase(std::remove_if(value.begin(), value.end(), [](unsigned char c) { return std::isspace(c) != 0; }), value.end());
+    for (size_t pos = 0; (pos = value.find("\xC2\xB7", pos)) != std::string::npos; ++pos) value.replace(pos, 2, "*");
+    for (size_t pos = 0; (pos = value.find("\xC3\x97", pos)) != std::string::npos; ++pos) value.replace(pos, 2, "*");
+    return value;
+}
+
+EvalValue evaluateExpression(const std::string& expression, double x, double y) {
+    const std::string compact = trimSpaces(expression);
+    // Supported finite-sum notation: sum_{i=1}^n(<expression in i,n,x,y>).
+    // It intentionally accepts only a bounded, explicit natural upper limit.
+    if (compact.rfind("sum_{", 0) == 0 && compact.size() > 12) {
+        const size_t equals = compact.find("=1}^");
+        if (equals == std::string::npos || equals != 6 || compact[5] != 'i') {
+            return {0.0, false, "Unsupported summation header; expected sum_{i=1}^n"};
+        }
+        const size_t upperBound = equals + 4;
+        if (upperBound >= compact.size() || compact[upperBound] != 'n') {
+            return {0.0, false, "Summation upper bound must be n"};
+        }
+        std::string body = compact.substr(upperBound + 1);
+        if (body.size() >= 2 && body.front() == '(' && body.back() == ')') body = body.substr(1, body.size() - 2);
+        if (body.empty()) return {0.0, false, "Summation body is empty"};
+        if (x < 0.0 || std::floor(x) != x) return {0.0, false, "Summation requires a non-negative integer n"};
+        if (x > 10000.0) return {0.0, false, "Summation bound exceeds safety limit"};
+        double total = 0.0;
+        for (int index = 1; index <= static_cast<int>(x); ++index) {
+            const EvalValue term = ExprParser(body, static_cast<double>(index)).parse(x, y);
+            if (!term.valid) return term;
+            total += term.val;
+            if (!std::isfinite(total)) return {0.0, false, "Summation overflow or NaN"};
+        }
+        return {total, true, ""};
+    }
+    return ExprParser(expression).parse(x, y);
+}
+
 NumericResult NumericEvaluator::testHypothesis(
     const std::string& lhs_expr,
     const std::string& rhs_expr,
     uint64_t seed
 ) {
+    return testHypothesis(lhs_expr, rhs_expr, seed, false);
+}
+
+NumericResult NumericEvaluator::testHypothesis(
+    const std::string& lhs_expr,
+    const std::string& rhs_expr,
+    uint64_t seed,
+    bool natural_domain
+) {
     NumericResult result;
 
     // Probe points
-    const std::vector<double> probes = {-10.0, -5.0, -2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0, 5.0, 10.0};
+    const std::vector<double> probes = natural_domain
+        // AXIOMA's finite-sum candidates state n >= 1 unless they explicitly
+        // declare a zero case.  Do not manufacture a counterexample outside
+        // that declared research domain.
+        ? std::vector<double>{1.0, 2.0, 3.0, 5.0, 10.0, 25.0}
+        : std::vector<double>{-10.0, -5.0, -2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0, 5.0, 10.0};
     int tested = 0;
 
     // 1. Grid testing on probes
     for (double x : probes) {
         for (double y : probes) {
-            ExprParser p1(lhs_expr);
-            ExprParser p2(rhs_expr);
-
-            auto v1 = p1.parse(x, y);
-            auto v2 = p2.parse(x, y);
+            auto v1 = evaluateExpression(lhs_expr, x, y);
+            auto v2 = evaluateExpression(rhs_expr, x, y);
 
             if (!v1.valid || !v2.valid) {
                 // If parsing fundamentally fails on simple valid input, it's not a numeric expression
@@ -177,6 +259,11 @@ NumericResult NumericEvaluator::testHypothesis(
             }
 
             tested++;
+            if (result.first_observation.empty()) {
+                std::ostringstream observation;
+                observation << "x=" << x << ", y=" << y << " (LHS=" << v1.val << ", RHS=" << v2.val << ")";
+                result.first_observation = observation.str();
+            }
             if (std::abs(v1.val - v2.val) > 1e-9) {
                 result.verdict = NumericVerdict::Counterexample;
                 std::ostringstream ss;
@@ -192,20 +279,23 @@ NumericResult NumericEvaluator::testHypothesis(
     // 2. Randomized testing from seed
     std::mt19937_64 rng(seed);
     std::uniform_real_distribution<double> dist(-50.0, 50.0);
+    std::uniform_int_distribution<int> natural_dist(0, 50);
 
     for (int i = 0; i < 40; ++i) {
-        double x = dist(rng);
-        double y = dist(rng);
+        double x = natural_domain ? static_cast<double>(natural_dist(rng)) : dist(rng);
+        double y = natural_domain ? static_cast<double>(natural_dist(rng)) : dist(rng);
 
-        ExprParser p1(lhs_expr);
-        ExprParser p2(rhs_expr);
-
-        auto v1 = p1.parse(x, y);
-        auto v2 = p2.parse(x, y);
+        auto v1 = evaluateExpression(lhs_expr, x, y);
+        auto v2 = evaluateExpression(rhs_expr, x, y);
 
         if (!v1.valid || !v2.valid) continue;
 
         tested++;
+        if (result.first_observation.empty()) {
+            std::ostringstream observation;
+            observation << "x=" << x << ", y=" << y << " (LHS=" << v1.val << ", RHS=" << v2.val << ")";
+            result.first_observation = observation.str();
+        }
         if (std::abs(v1.val - v2.val) > 1e-9) {
             result.verdict = NumericVerdict::Counterexample;
             std::ostringstream ss;

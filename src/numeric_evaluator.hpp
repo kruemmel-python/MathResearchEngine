@@ -26,6 +26,7 @@ struct NumericResult {
     std::string counterexample_point;
     int points_tested = 0;
     std::string details;
+    std::string first_observation;
 };
 
 class NumericEvaluator {
@@ -37,6 +38,13 @@ public:
         const std::string& lhs_expr,
         const std::string& rhs_expr,
         uint64_t seed = 42
+    );
+
+    NumericResult testHypothesis(
+        const std::string& lhs_expr,
+        const std::string& rhs_expr,
+        uint64_t seed,
+        bool natural_domain
     );
 
     // Parses a Lean algebraic statement like "∀ (x y : Nat), x + y = y + x"

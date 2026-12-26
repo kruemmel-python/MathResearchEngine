@@ -2,7 +2,6 @@
 #include "common.hpp"
 #include "software_json.hpp"
 #include "math_validation.hpp"
-#include "kr_compiler.hpp"
 
 #include <fstream>
 #include <cstdlib>
@@ -518,7 +517,7 @@ Project lmStudioProject(const SoftwareResearchConfig& c, const std::string& prom
     const fs::path audit = c.workspace / "llm_audit";
     fs::create_directories(audit);
     const fs::path request = audit / ("request_" + std::to_string(seed) + ".json");
-
+    
     std::string modelPart;
     if (!c.model.empty() && c.model != "local-coding-model" && c.model != "auto") {
         modelPart = "\"model\":\"" + jsonEscape(c.model) + "\",";
@@ -582,7 +581,7 @@ Project lmStudioProject(const SoftwareResearchConfig& c, const std::string& prom
     const auto& choices = root.at("choices");
     check(choices.kind == software_json::Value::Kind::array_value && !choices.array.empty(), "LM Studio: no choices");
     std::string content = choices.array[0].at("message").at("content").str();
-
+    
     size_t fence_start = content.find("```json");
     if (fence_start != std::string::npos) {
         fence_start += 7;
@@ -642,14 +641,27 @@ std::string buildMode() {
     return mode == "MSVC" || mode == "KR" ? mode : "AUTO";
 }
 
+fs::path krExecutable() {
+    const std::string value = environmentValue("MRE_KR_COMPILER");
+    if (!value.empty() && fs::is_regular_file(value)) return fs::path(value);
+
+    const std::vector<fs::path> candidates = {
+        "F:\\KR_COMPILER\\KR-Portable-CPP-MultiHost_v2.4\\KR-COMPILE.exe",
+        "F:\\KR_COMPILER\\KR-Portable-CPP-MultiHost_v2.4\\launcher\\build-windows-native\\out\\KR-COMPILE.exe",
+        "F:\\KR_COMPILER\\KR-Portable-CPP-Paket\\KR-COMPILE.exe"
+    };
+    for (const auto& p : candidates) {
+        if (fs::is_regular_file(p)) return p;
+    }
+    return fs::path();
+}
+
 fs::path candidateExe(const fs::path& project, bool kr) {
     if (kr) {
         fs::path p = project / "KR_BUILD" / "Release" / "research_candidate.exe";
         if (fs::exists(p)) return p;
         p = project / "KR_BUILD" / "research_candidate.exe";
         if (fs::exists(p)) return p;
-        p = findKrArtifact(project);
-        if (!p.empty()) return p;
     }
 #ifdef _WIN32
     const fs::path win = project / "build" / "Release" / "research_candidate.exe";
@@ -677,16 +689,17 @@ fs::path findGuiExe(const fs::path& project, bool kr) {
 }
 
 ProcessResult buildWithKR(const fs::path& project, uint32_t timeout) {
-    const KrBuildInvocation invocation = resolveKrBuildInvocation(project);
+    const fs::path compiler = krExecutable();
     ProcessResult result;
-    if (!invocation.available) {
-        result.output = invocation.diagnostic;
+    if (compiler.empty() || !fs::is_regular_file(compiler)) {
+        result.output = "KR compiler missing. Set MRE_KR_COMPILER to the full KR-COMPILE.exe path.";
         result.exit_code = 127;
         return result;
     }
 #ifdef _WIN32
-    result = runProcess(invocation.command, std::max<uint32_t>(timeout, 1800000U));
-    result.output = "[KR_PROVIDER] " + invocation.provider + "\n" + result.output;
+    const std::string command = shellQuote(utf8(compiler)) + " --build " +
+        shellQuote(utf8(fs::absolute(project))) + " --target WINDOWS --configuration Release";
+    result = runProcess(command, std::max<uint32_t>(timeout, 1800000U));
     const fs::path buildLog = project / "KR_BUILD" / "build.log";
     if (fs::exists(buildLog)) {
         std::ifstream f(buildLog, std::ios::binary);
@@ -1060,7 +1073,6 @@ int runAutonomousSoftwareSynthesis(const SoftwareResearchConfig& c) {
 }
 
 int runSoftwareLabSelftest(const fs::path& temp_dir) {
-    (void)temp_dir;
     check(selftestConfirmed("[SELFTEST] All tests passed successfully!\n"), "Gemini selftest success not recognized");
     check(selftestConfirmed("SELFTEST PASS\n"), "Legacy selftest success not recognized");
     check(!selftestConfirmed("All tests look good"), "Unqualified success prose accepted");
@@ -1080,12 +1092,9 @@ int runSoftwareLabSelftest(const fs::path& temp_dir) {
     }
 
     // 3. Test Full Execution & GUI Probe in isolated environment
-    const auto runId = std::chrono::high_resolution_clock::now().time_since_epoch().count();
-    const fs::path isolatedRun = fs::temp_directory_path() /
-        ("mre_software_selftest_" + std::to_string(runId));
     SoftwareResearchConfig cGui;
-    cGui.memory_db = isolatedRun / "memory_gui.sqlite";
-    cGui.workspace = isolatedRun / "workspace_gui";
+    cGui.memory_db = temp_dir / "memory_gui.sqlite";
+    cGui.workspace = temp_dir / "workspace_gui";
     cGui.iterations = 1;
     cGui.seed = 42;
     cGui.application_type = "win32_gui";
@@ -1093,13 +1102,9 @@ int runSoftwareLabSelftest(const fs::path& temp_dir) {
 
     runAutonomousSoftwareResearch(cGui);
 
-    {
-        Db db(cGui.memory_db, true);
-        check(db.count("SELECT COUNT(*) FROM software_experiments") == 1, "GUI selftest experiment count failed");
-        check(db.count("SELECT COUNT(*) FROM software_experiments WHERE status='GUI_AND_SELFTEST_PASS'") == 1, "Win32 GUI Probe or test runner selftest failed");
-    }
-    std::error_code cleanupError;
-    fs::remove_all(isolatedRun, cleanupError);
+    Db db(cGui.memory_db, true);
+    check(db.count("SELECT COUNT(*) FROM software_experiments") == 1, "GUI selftest experiment count failed");
+    check(db.count("SELECT COUNT(*) FROM software_experiments WHERE status='GUI_AND_SELFTEST_PASS'") == 1, "Win32 GUI Probe or test runner selftest failed");
 
     std::cout << "AUTONOMOUS_SOFTWARE_SELFTEST_OK (Console & Win32 GUI Probe verified)\n";
     return 0;
